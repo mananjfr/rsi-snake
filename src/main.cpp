@@ -3,13 +3,18 @@
 #include "trainer.h"
 #include "view.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace fs = std::filesystem;
 
 static void usage() {
     std::printf(
@@ -25,6 +30,16 @@ static void usage() {
         "  --save-dir D   checkpoint directory (default saves)\n",
         Trainer::default_threads()
     );
+}
+
+static std::string resolve_save_dir(const std::string& given, bool explicit_dir) {
+    if (explicit_dir) return given;
+    if (fs::exists(given + "/checkpoint.txt") || fs::exists(given + "/best_model.txt")) return given;
+    std::string alt = std::string(GetApplicationDirectory()) + "../" + given;
+    if (fs::exists(alt + "/checkpoint.txt") || fs::exists(alt + "/best_model.txt")) return alt;
+    if (fs::exists(given)) return given;
+    if (fs::exists(alt)) return alt;
+    return given;
 }
 
 static void run_bench(int n, int games, int threads) {
@@ -113,7 +128,7 @@ static void run_bench(int n, int games, int threads) {
 }
 
 int main(int argc, char** argv) {
-    bool resume = false, watch = false, pure = false;
+    bool resume = false, watch = false, pure = false, explicit_dir = false;
     int n = Game::default_size;
     int bench_n = 0, train_n = 0, eval_n = 0, threads = 0;
     std::string dir = "saves";
@@ -128,7 +143,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--train") && i + 1 < argc) train_n = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--eval") && i + 1 < argc) eval_n = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc) threads = std::atoi(argv[++i]);
-        else if (!std::strcmp(argv[i], "--save-dir") && i + 1 < argc) dir = argv[++i];
+        else if (!std::strcmp(argv[i], "--save-dir") && i + 1 < argc) { dir = argv[++i]; explicit_dir = true; }
     }
 
     if (n < 2 || n > 200) {
@@ -139,21 +154,38 @@ int main(int argc, char** argv) {
     int workers = (threads > 0) ? threads : Trainer::default_threads();
     if (bench_n > 0) { run_bench(n, bench_n, workers); return 0; }
 
-    Trainer trainer(dir);
     if (train_n > 0) {
+        Trainer trainer(dir);
         if (resume) trainer.load_ckpt();
         trainer.train_headless(train_n, workers);
         return 0;
     }
     if (eval_n > 0) {
+        Trainer trainer(dir);
         if (!trainer.load_best()) return 1;
         trainer.eval(eval_n, workers);
         return 0;
     }
 
+    InitWindow(View::win_w, View::win_h, "Snake AI");
+    SetExitKey(KEY_NULL);
+    SetTargetFPS(60);
+
+    std::string save_path = resolve_save_dir(dir, explicit_dir);
+    Trainer gui_trainer(save_path);
+
     std::string msg;
     float msg_t = 0.0f;
     auto notify = [&](const std::string& s) { msg = s; msg_t = 2.6f; };
+
+    auto load_watch_state = [&]() {
+        bool has_ckpt = gui_trainer.load_ckpt();
+        bool has_best = gui_trainer.load_best();
+        gui_trainer.stats().watching = true;
+        gui_trainer.game().reset();
+        if (!has_best && !has_ckpt) notify("No saved model found");
+        else if (!has_best) notify("Loaded checkpoint");
+    };
 
     Game g(n);
     Solver solver(n);
@@ -183,27 +215,82 @@ int main(int argc, char** argv) {
 
     if (hud.active) {
         hud.last_move = solver.pick(g, hud.show_path, n > 10);
-    } else if (watch && trainer.load_best()) {
-        trainer.stats().watching = true;
+    } else if (watch) {
+        load_watch_state();
     } else if (resume) {
-        trainer.load_ckpt();
+        gui_trainer.load_ckpt();
     }
-
-    InitWindow(View::win_w, View::win_h, "Snake AI");
-    SetExitKey(KEY_NULL);
-    SetTargetFPS(60);
 
     View view;
     int spd = (n >= 50) ? 3 : (n >= 20 ? 2 : 1);
-    int fast_left = 0;
-    int fast_done = 0;
     float timer = 0.0f;
-    auto fast_t0 = std::chrono::steady_clock::now();
     bool quit = false;
 
+    std::thread bg_thread;
+    std::atomic<bool> bg_running{false};
+    std::atomic<bool> bg_done{false};
+    std::atomic<bool> bg_stop{false};
+    std::atomic<int> bg_count{0};
+    std::atomic<float> bg_eps{0.0f};
+    std::mutex snap_mu;
+    Stats bg_snap;
+    auto fast_t0 = std::chrono::steady_clock::now();
+
+    auto start_bg_train = [&]() {
+        if (bg_running.load()) return;
+        if (gui_trainer.stats().watching) {
+            gui_trainer.load_ckpt();
+            gui_trainer.stats().watching = false;
+        }
+        bg_stop.store(false);
+        bg_done.store(false);
+        bg_count.store(0);
+        bg_eps.store(gui_trainer.agent().eps());
+        {
+            std::lock_guard<std::mutex> lk(snap_mu);
+            bg_snap = gui_trainer.stats();
+        }
+        fast_t0 = std::chrono::steady_clock::now();
+        bg_running.store(true);
+
+        bg_thread = std::thread([&]() {
+            gui_trainer.train_headless(1000, workers, true, &bg_stop,
+                [&](int done_so_far, const Stats& st, float eps) {
+                    bg_count.store(done_so_far);
+                    bg_eps.store(eps);
+                    std::lock_guard<std::mutex> lk(snap_mu);
+                    bg_snap = st;
+                });
+            gui_trainer.save_ckpt();
+            bg_done.store(true);
+        });
+    };
+
+    auto finish_bg_train = [&](bool cancelled) {
+        if (!bg_running.load()) return;
+        if (cancelled) bg_stop.store(true);
+        if (bg_thread.joinable()) bg_thread.join();
+        bg_running.store(false);
+        bg_done.store(false);
+        double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - fast_t0).count();
+        int done = bg_count.load();
+        double gps = (secs > 0.01) ? double(done) / secs : 0.0;
+        gui_trainer.game().reset();
+        timer = 0.0f;
+        if (cancelled) notify(TextFormat("Stopped at +%d & saved", done));
+        else notify(TextFormat("Done +%d in %.1fs (%.0f games/s)", done, secs, gps));
+    };
+
     while (!WindowShouldClose() && !quit) {
-        float dt = GetFrameTime();
-        if (msg_t > 0.0f && fast_left == 0) {
+        float dt = std::min(GetFrameTime(), 0.05f);
+        bool training_fast = bg_running.load();
+
+        if (training_fast && bg_done.load()) {
+            finish_bg_train(false);
+            training_fast = false;
+        }
+
+        if (msg_t > 0.0f && !training_fast) {
             msg_t -= dt;
             if (msg_t <= 0.0f) msg.clear();
         }
@@ -254,6 +341,7 @@ int main(int argc, char** argv) {
             if (IsKeyPressed(KEY_ESCAPE) || (hud.active && btn == 5)) quit = true;
             if (IsKeyPressed(KEY_SPACE) || btn == 1) {
                 spd = (spd + 1) % (hud.active ? 4 : 3);
+                timer = 0.0f;
                 notify(spd == 0 ? "Speed: 1x" : spd == 1 ? "Speed: 6x" : spd == 2 ? "Speed: 40x" : "Speed: Max");
             }
             if ((IsKeyPressed(KEY_V) || (hud.active && btn == 2)) && hud.active) {
@@ -265,14 +353,14 @@ int main(int argc, char** argv) {
                     else {
                         hud.active = false;
                         spd = std::min(spd, 2);
-                        trainer.load_best();
-                        trainer.stats().watching = true;
-                        trainer.game().reset();
+                        timer = 0.0f;
+                        load_watch_state();
                         notify("Switched to Neural Net");
                     }
                 } else {
-                    fast_left = 0;
+                    if (bg_running.load()) finish_bg_train(true);
                     hud.active = true;
+                    timer = 0.0f;
                     set_board(n);
                 }
             }
@@ -283,43 +371,39 @@ int main(int argc, char** argv) {
                     hud.clear_run();
                     run_t0 = std::chrono::steady_clock::now();
                     hud.last_move = solver.pick(g, hud.show_path, n > 10);
-                } else {
-                    trainer.game().reset();
+                } else if (!bg_running.load()) {
+                    gui_trainer.game().reset();
                 }
                 timer = 0.0f;
             }
             if (!hud.active) {
                 if (IsKeyPressed(KEY_F) || btn == 2) {
-                    if (fast_left > 0) {
-                        fast_left = 0;
-                        trainer.save_ckpt();
-                        trainer.game().reset();
-                        notify("Training paused & saved");
-                    } else {
-                        trainer.stats().watching = false;
-                        fast_left = 1000;
-                        fast_done = 0;
-                        fast_t0 = std::chrono::steady_clock::now();
-                    }
+                    if (bg_running.load()) finish_bg_train(true);
+                    else start_bg_train();
+                    training_fast = bg_running.load();
                 }
                 if (IsKeyPressed(KEY_M) || btn == 4) {
-                    fast_left = 0;
-                    if (!trainer.stats().watching) {
-                        trainer.save_ckpt();
-                        if (trainer.load_best()) {
-                            trainer.stats().watching = true;
-                            trainer.game().reset();
-                        }
+                    if (bg_running.load()) finish_bg_train(true);
+                    if (!gui_trainer.stats().watching) {
+                        gui_trainer.save_ckpt();
+                        load_watch_state();
+                        notify("Watching best model");
                     } else {
-                        trainer.load_ckpt();
-                        trainer.stats().watching = false;
-                        trainer.game().reset();
+                        gui_trainer.load_ckpt();
+                        gui_trainer.stats().watching = false;
+                        gui_trainer.game().reset();
+                        notify("Live training mode");
                     }
+                    timer = 0.0f;
                 }
-                if (IsKeyPressed(KEY_S) || btn == 5) {
-                    trainer.save_ckpt();
-                    trainer.save_best();
-                    notify("Progress saved");
+                if ((IsKeyPressed(KEY_S) || btn == 5) && !bg_running.load()) {
+                    if (gui_trainer.stats().watching) {
+                        notify("Switch to Train Mode to save");
+                    } else {
+                        gui_trainer.save_ckpt();
+                        gui_trainer.save_best();
+                        notify("Progress saved");
+                    }
                 }
             }
         }
@@ -397,46 +481,43 @@ int main(int argc, char** argv) {
                 rate_t0 = std::chrono::steady_clock::now();
             }
             view.tick(dt);
-            view.render(g, trainer.stats(), 0.0f, spd, false, hud, msg.c_str());
+            view.render(g, gui_trainer.stats(), 0.0f, spd, false, hud, msg.c_str());
         } else {
-            bool training_fast = (fast_left > 0);
-            float hz = (spd == 0) ? 9.0f : (spd == 1) ? 54.0f : 360.0f;
-            float interval = 1.0f / hz;
-
             if (training_fast) {
-                int burst = std::min(fast_left, workers * 8);
-                trainer.train_headless(burst, workers, true);
-                fast_left -= burst;
-                fast_done += burst;
+                int done = bg_count.load();
                 double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - fast_t0).count();
-                double gps = (secs > 0.01) ? double(fast_done) / secs : 0.0;
-                if (fast_left == 0) {
-                    trainer.save_ckpt();
-                    notify(TextFormat("Done +1000 in %.1fs (%.0f games/s)", secs, gps));
-                    training_fast = false;
-                } else {
-                    msg = TextFormat("Training: %d left (%.0f games/s)", fast_left, gps);
+                double gps = (secs > 0.01) ? double(done) / secs : 0.0;
+                msg = TextFormat("Training: %d/1000 (%.0f games/s)", done, gps);
+                Stats copy;
+                {
+                    std::lock_guard<std::mutex> lk(snap_mu);
+                    copy = bg_snap;
                 }
+                view.tick(dt);
+                view.render(gui_trainer.game(), copy, bg_eps.load(), spd, true, hud, msg.c_str());
             } else {
-                bool train = !trainer.stats().watching;
+                float hz = (spd == 0) ? 9.0f : (spd == 1) ? 54.0f : 360.0f;
+                float interval = 1.0f / hz;
+                bool train = !gui_trainer.stats().watching;
                 timer += dt;
                 int cap = (spd == 2) ? 12 : 4;
                 int done_n = 0;
                 while (timer >= interval && done_n < cap) {
                     timer -= interval;
                     done_n += 1;
-                    StepInfo r = trainer.step(train);
-                    if (r.done) trainer.game().reset();
+                    StepInfo r = gui_trainer.step(train);
+                    if (r.done) gui_trainer.game().reset();
                 }
-            }
 
-            view.tick(dt);
-            view.render(trainer.game(), trainer.stats(), trainer.agent().eps(), spd, training_fast, hud, msg.c_str());
+                view.tick(dt);
+                view.render(gui_trainer.game(), gui_trainer.stats(), gui_trainer.agent().eps(), spd, false, hud, msg.c_str());
+            }
         }
     }
 
-    if (!hud.active && !trainer.stats().watching && trainer.stats().games > 0) {
-        trainer.save_ckpt();
+    if (bg_running.load()) finish_bg_train(true);
+    if (!hud.active && !gui_trainer.stats().watching && gui_trainer.stats().games > 0) {
+        gui_trainer.save_ckpt();
     }
 
     view.close();

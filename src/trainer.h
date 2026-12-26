@@ -2,7 +2,9 @@
 
 #include "game.h"
 #include "net.h"
+#include <atomic>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -28,7 +30,9 @@ public:
 
     void ensure_dir() const;
     StepInfo step(bool train);
-    void train_headless(int count, int threads = 0, bool quiet = false);
+    void train_headless(int count, int threads = 0, bool quiet = false,
+                        std::atomic<bool>* stop = nullptr,
+                        const std::function<void(int, const Stats&, float)>& on_batch = nullptr);
     void eval(int count, int threads = 0);
 
     bool save_best() const;

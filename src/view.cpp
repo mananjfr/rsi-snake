@@ -301,11 +301,21 @@ void View::draw_line_plot(Rectangle box, const char* title, const std::vector<fl
         return;
     }
 
-    for (size_t i = 1; i < vals.size(); ++i) {
-        float x0 = px + (float(i - 1) / float(vals.size() - 1)) * gw;
-        float y0 = py + gh - std::clamp(vals[i - 1] / max_v, 0.0f, 1.0f) * gh;
-        float x1 = px + (float(i) / float(vals.size() - 1)) * gw;
-        float y1 = py + gh - std::clamp(vals[i] / max_v, 0.0f, 1.0f) * gh;
+    size_t n = vals.size();
+    size_t step = (n > 220) ? (n / 200) : 1;
+    size_t pts = (n + step - 1) / step;
+    if (vals.back() != vals[(pts - 1) * step]) pts += 1;
+
+    auto val_at = [&](size_t k) {
+        size_t idx = std::min(k * step, n - 1);
+        return vals[idx];
+    };
+
+    for (size_t i = 1; i < pts; ++i) {
+        float x0 = px + (float(i - 1) / float(pts - 1)) * gw;
+        float y0 = py + gh - std::clamp(val_at(i - 1) / max_v, 0.0f, 1.0f) * gh;
+        float x1 = px + (float(i) / float(pts - 1)) * gw;
+        float y1 = py + gh - std::clamp(val_at(i) / max_v, 0.0f, 1.0f) * gh;
         DrawLineEx({x0, y0}, {x1, y1}, 1.8f, col_ink);
     }
 

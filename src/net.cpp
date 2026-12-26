@@ -162,6 +162,8 @@ float Agent::train_batch() {
     constexpr float eps = 1e-8f;
     b1_pow_ *= b1;
     b2_pow_ *= b2;
+    if (b1_pow_ < 1e-30f) b1_pow_ = 0.0f;
+    if (b2_pow_ < 1e-30f) b2_pow_ = 0.0f;
     const float inv1 = 1.0f / (1.0f - b1_pow_);
     const float inv2 = 1.0f / (1.0f - b2_pow_);
 

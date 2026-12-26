@@ -125,7 +125,9 @@ struct Rollout {
 };
 }
 
-void Trainer::train_headless(int count, int threads, bool quiet) {
+void Trainer::train_headless(int count, int threads, bool quiet,
+                             std::atomic<bool>* stop,
+                             const std::function<void(int, const Stats&, float)>& on_batch) {
     ensure_dir();
     if (threads <= 0) threads = default_threads();
     threads = std::max(1, std::min(threads, 8));
@@ -142,7 +144,7 @@ void Trainer::train_headless(int count, int threads, bool quiet) {
         seeds[t] = (uint64_t(rd()) << 32) ^ uint64_t(rd() + t * 2654435761u);
     }
 
-    while (stats_.games < target_g) {
+    while (stats_.games < target_g && !(stop && stop->load())) {
         int rem = target_g - stats_.games;
         int batch = std::min(rem, threads * 2);
         int active = std::min(threads, batch);
@@ -208,6 +210,8 @@ void Trainer::train_headless(int count, int threads, bool quiet) {
 
         int updates = std::min(400, std::max(1, static_cast<int>(n_steps / Agent::train_every)));
         for (int i = 0; i < updates; ++i) agent_.train_batch();
+
+        if (on_batch) on_batch(stats_.games - start_g, stats_, agent_.eps());
 
         if (!quiet && (stats_.games >= next_log || stats_.games == target_g)) {
             double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
